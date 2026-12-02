@@ -7,6 +7,14 @@ import (
 	"github.com/sipeed/picoclaw/pkg/commands"
 )
 
+// TurnUsageReporter — channels that can attach a turn's aggregated LLM usage
+// to a reply that was already delivered by streaming. The manager calls it when
+// it drops the final outbound message as a duplicate of the streamed reply, so
+// the usage that only the final message carries is not dropped with it.
+type TurnUsageReporter interface {
+	ReportStreamedTurnUsage(ctx context.Context, chatID string, usage *bus.TurnUsage) error
+}
+
 // TypingCapable — channels that can show a typing/thinking indicator.
 // StartTyping begins the indicator and returns a stop function.
 // The stop function MUST be idempotent and safe to call multiple times.

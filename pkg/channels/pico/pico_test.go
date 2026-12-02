@@ -1108,3 +1108,56 @@ func TestSend_IncludesTurnUsageOnCreateAndFinalizedUpdate(t *testing.T) {
 		t.Fatal("expected message.update to be delivered")
 	}
 }
+
+func TestReportStreamedTurnUsage_UpdatesFinalizedStreamOnce(t *testing.T) {
+	ch := newTestPicoChannel(t)
+	ch.config.Streaming = config.StreamingConfig{Enabled: true}
+	if err := ch.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer ch.Stop(context.Background())
+
+	clientConn, received, cleanup := newTestPicoWebSocket(t)
+	defer cleanup()
+	ch.addConnForTest(&picoConn{id: "conn-1", conn: clientConn, sessionID: "sess-1"})
+
+	usage := &bus.TurnUsage{TurnID: "turn-1", InputTokens: 100, OutputTokens: 10, TotalTokens: 110, Calls: 2}
+
+	// Nothing streamed yet: nothing to attach to.
+	if err := ch.ReportStreamedTurnUsage(context.Background(), "pico:sess-1", usage); err != nil {
+		t.Fatalf("ReportStreamedTurnUsage() error = %v", err)
+	}
+	assertNoPicoMessage(t, received)
+
+	streamer, err := ch.BeginStream(context.Background(), "pico:sess-1")
+	if err != nil {
+		t.Fatalf("BeginStream() error = %v", err)
+	}
+	streamer.(interface{ SetModelName(modelName string) }).SetModelName("gpt-5.4")
+	if err := streamer.Finalize(context.Background(), "streamed answer"); err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+	created := mustReceivePicoMessage(t, received)
+	msgID, _ := created.Payload["message_id"].(string)
+
+	if err := ch.ReportStreamedTurnUsage(context.Background(), "pico:sess-1", usage); err != nil {
+		t.Fatalf("ReportStreamedTurnUsage() error = %v", err)
+	}
+	update := mustReceivePicoMessage(t, received)
+	if update.Type != TypeMessageUpdate || update.Payload["message_id"] != msgID {
+		t.Fatalf("usage frame = %s %v, want message.update of %q", update.Type, update.Payload["message_id"], msgID)
+	}
+	if update.Payload[PayloadKeyContent] != "streamed answer" || update.Payload[PayloadKeyModelName] != "gpt-5.4" {
+		t.Fatalf("usage frame payload = %+v, want unchanged content and model", update.Payload)
+	}
+	got, ok := update.Payload[PayloadKeyTurnUsage].(map[string]any)
+	if !ok || got["turn_id"] != "turn-1" || got["total_tokens"] != float64(110) || got["calls"] != float64(2) {
+		t.Fatalf("turn_usage = %#v, want turn-1 with 110 tokens and 2 calls", update.Payload[PayloadKeyTurnUsage])
+	}
+
+	// Reported once; a second report has nothing left to attach to.
+	if err := ch.ReportStreamedTurnUsage(context.Background(), "pico:sess-1", usage); err != nil {
+		t.Fatalf("ReportStreamedTurnUsage() error = %v", err)
+	}
+	assertNoPicoMessage(t, received)
+}

@@ -16,7 +16,11 @@ type GitHubCopilotProvider struct {
 	client  *copilot.Client
 	session *copilot.Session
 
-	mu     sync.Mutex
+	mu sync.Mutex
+	// chatMu serializes Chat calls. The provider has one Copilot session, which
+	// is a single conversation: the runtime handles one message at a time, and
+	// SendAndWait cannot tell which session.idle / assistant.message belongs to
+	// which caller. Overlapping calls would mix up both replies and usage.
 	chatMu sync.Mutex
 }
 
@@ -106,6 +110,10 @@ func (p *GitHubCopilotProvider) Chat(
 	p.chatMu.Lock()
 	defer p.chatMu.Unlock()
 
+	// The runtime emits assistant.usage for each model call before the turn's
+	// session.idle, and the SDK runs handlers serially in arrival order. So by
+	// the time SendAndWait sees session.idle, this collector has seen every
+	// usage event of the turn, and unsubscribing afterwards loses nothing.
 	usage := &copilotUsageCollector{}
 	unsubscribe := session.On(usage.handle)
 	resp, err := session.SendAndWait(ctx, copilot.MessageOptions{

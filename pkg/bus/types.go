@@ -48,6 +48,11 @@ type InboundMessage struct {
 	SenderID  string `json:"sender_id"`
 	ChatID    string `json:"chat_id"`
 	MessageID string `json:"message_id,omitempty"` // platform message ID
+
+	// CarriedUsage is LLM usage already spent producing this message, e.g. by
+	// an async sub-turn whose result it delivers. The turn that processes the
+	// message adds it to its own TurnUsage, so it is reported exactly once.
+	CarriedUsage *TurnUsage `json:"carried_usage,omitempty"`
 }
 
 // OutboundScope captures the structured session scope associated with an
@@ -72,11 +77,35 @@ type ContextUsage struct {
 	UsedPercent       int `json:"used_percent"`        // 0-100, relative to compressAt
 }
 
+// TurnUsage is the LLM token usage of one agent turn, summed over every LLM
+// call the turn made (main loop, sync sub-turns, summarization, compaction,
+// /btw, voice transcription, and usage carried in from async sub-turns).
+//
+// One turn can attach the same TurnUsage to several outbound messages, with
+// growing totals. Consumers should keep the latest value per TurnID and sum
+// across different TurnIDs.
 type TurnUsage struct {
+	TurnID       string `json:"turn_id,omitempty"`
 	InputTokens  int    `json:"input_tokens"`
 	OutputTokens int    `json:"output_tokens"`
 	TotalTokens  int    `json:"total_tokens"`
-	Model        string `json:"model,omitempty"`
+	// Calls is the number of LLM calls that reported usage.
+	Calls int `json:"calls"`
+	// Model is the model of the most recent call. Use ByModel for pricing.
+	Model   string                `json:"model,omitempty"`
+	ByModel map[string]ModelUsage `json:"by_model,omitempty"`
+	// UnmeteredCalls counts LLM calls that returned no usage data. When it is
+	// non-zero, Incomplete is true and the token counts are a lower bound.
+	UnmeteredCalls int  `json:"unmetered_calls,omitempty"`
+	Incomplete     bool `json:"incomplete,omitempty"`
+}
+
+// ModelUsage is the part of a TurnUsage served by one model.
+type ModelUsage struct {
+	Calls        int `json:"calls"`
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	TotalTokens  int `json:"total_tokens"`
 }
 
 type OutboundMessage struct {

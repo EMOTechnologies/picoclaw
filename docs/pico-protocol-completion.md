@@ -162,6 +162,43 @@ case "message.create":
     }
 ```
 
+## Token Usage
+
+Pico payloads can carry two usage fields. They measure different things.
+
+| Field | Covers | Sent on | Use it for |
+|---|---|---|---|
+| `turn_usage` | **Every** LLM call of the turn: tool-loop iterations, sync sub-agents, summarization and compaction, `/btw`, voice transcription, and usage carried in from async sub-agents | The final reply of the turn: `message.create`, or a `message.update` of the streamed reply | **Metering and billing** |
+| `usage` | Only the last LLM call of a streamed reply | Streamed `message.create` / `message.update` | Display only. Do not bill on it |
+
+`turn_usage` shape:
+
+```json
+{
+  "turn_id": "7c0c…",
+  "input_tokens": 1234,
+  "output_tokens": 56,
+  "total_tokens": 1290,
+  "calls": 3,
+  "model": "claude-sonnet-4-5",
+  "by_model": {
+    "claude-sonnet-4-5": { "calls": 2, "input_tokens": 1000, "output_tokens": 50, "total_tokens": 1050 },
+    "gpt-4o-mini":       { "calls": 1, "input_tokens": 234,  "output_tokens": 6,  "total_tokens": 240 }
+  },
+  "unmetered_calls": 1,
+  "incomplete": true
+}
+```
+
+- `model` is the model of the last call. Price with `by_model`, because one turn can use several models (fallback, sub-agents, summarizer, transcriber).
+- `incomplete: true` means `unmetered_calls` LLM calls returned no usage data, so the token counts are a lower bound. A turn with no LLM calls sends no `turn_usage` at all.
+- A turn can send `turn_usage` on more than one message with growing totals. Keep the **latest value per `turn_id`** and **sum across different `turn_id`s**.
+- **Streamed replies.** The stream is finalized before the turn ends. Pico then re-sends the streamed message as a `message.update` with the same `message_id` and content, plus `turn_usage`.
+- **Async sub-agents (`spawn`)** do not hold up the reply. Their usage is added to the follow-up turn that delivers their result, so it is reported once, under that turn's `turn_id`.
+- **Compaction and summarization** that run after the reply are waited for (up to 2 minutes), so their usage is part of the same `turn_usage`.
+
+The webhook processor applies these rules and puts the job total in the `usage` field of the terminal callback (`completed`, `waiting_user_input`, `failed`). Usage from a follow-up turn that arrives after the job has ended is not included.
+
 ## Backward Compatibility
 
 ✅ **Fully backward compatible**

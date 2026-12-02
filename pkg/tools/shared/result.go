@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/sipeed/picoclaw/pkg/bus"
 	"github.com/sipeed/picoclaw/pkg/providers"
 )
 
@@ -59,6 +60,11 @@ type ToolResult struct {
 	// user's request at the channel/output level, so the agent loop can stop
 	// without a follow-up assistant response.
 	ResponseHandled bool `json:"response_handled,omitempty"`
+
+	// CarriedUsage is the LLM usage an async sub-turn spent producing this
+	// result. The agent forwards it to the follow-up turn that delivers the
+	// result, so it is metered once without blocking the parent's reply.
+	CarriedUsage *bus.TurnUsage `json:"-"`
 }
 
 // ContentForLLM returns the normalized textual content to append to the

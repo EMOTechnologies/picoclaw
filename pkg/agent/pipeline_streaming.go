@@ -108,8 +108,17 @@ func (p *Pipeline) tryConfiguredStreamingLLM(
 		)
 	}
 	logConfiguredStreamingSummary(ts, exec, chunkCount, firstChunkAt, lastChunkAt, streamErr)
+	// Responses returned to CallLLM are metered there. Any stream response this
+	// function drops (because it errors out or falls back to Chat) was still
+	// produced by the provider, so meter it here.
+	meterDroppedStream := func() {
+		if response != nil {
+			ts.usage.add(response.Usage, exec.llmModel)
+		}
+	}
 	if streamErr == nil {
 		if updateErr := publisher.Err(); updateErr != nil {
+			meterDroppedStream()
 			logFields := map[string]any{
 				"agent_id": ts.agent.ID,
 				"channel":  ts.channel,
@@ -136,6 +145,7 @@ func (p *Pipeline) tryConfiguredStreamingLLM(
 		}
 	}
 	if streamErr != nil {
+		meterDroppedStream()
 		if !publisher.Published() {
 			logger.WarnCF("agent", "ChatStream failed before visible output; retrying with Chat", map[string]any{
 				"agent_id": ts.agent.ID,
@@ -155,6 +165,11 @@ func (p *Pipeline) tryConfiguredStreamingLLM(
 				exec.streamingFallback = true
 			}
 			return fallbackResponse, true, err
+		}
+		if response == nil {
+			// Output was already streamed to the user, so tokens were produced,
+			// but the provider failed before reporting usage.
+			ts.usage.addUnmetered(exec.llmModel)
 		}
 		return nil, true, configuredStreamingVisibleError{err: streamErr}
 	}

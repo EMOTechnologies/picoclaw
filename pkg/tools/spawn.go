@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/sipeed/picoclaw/pkg/backgroundwork"
 )
 
 type SpawnTool struct {
@@ -129,10 +127,9 @@ Task: %s`,
 
 	// Use spawner if available (direct SpawnSubTurn call)
 	if t.spawner != nil {
-		// Launch async sub-turn in goroutine
-		done := backgroundwork.Begin(ctx)
+		// Launch async sub-turn in goroutine. It is fire-and-forget: the parent
+		// reply does not wait for it, and its LLM usage travels with the result.
 		go func() {
-			defer done()
 			result, err := t.spawner.SpawnSubTurn(ctx, SubTurnConfig{
 				Model:         t.defaultModel,
 				Tools:         nil, // Will inherit from parent via context
@@ -144,7 +141,11 @@ Task: %s`,
 				TargetAgentID: targetAgentID,
 			})
 			if err != nil {
-				result = ErrorResult(fmt.Sprintf("Spawn failed: %v", err)).WithError(err)
+				errResult := ErrorResult(fmt.Sprintf("Spawn failed: %v", err)).WithError(err)
+				if result != nil {
+					errResult.CarriedUsage = result.CarriedUsage
+				}
+				result = errResult
 			}
 
 			// Call callback if provided

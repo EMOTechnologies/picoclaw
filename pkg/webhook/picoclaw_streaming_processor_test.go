@@ -166,3 +166,74 @@ func TestStreamPicoClawAI_ErrorCallbackCarriesUsageSeenSoFar(t *testing.T) {
 		t.Fatalf("failed usage = %#v, want total_tokens 110", last["usage"])
 	}
 }
+
+func turnUsageFrameForTurn(msgType, content, turnID, model string, input, output int, incomplete bool) map[string]any {
+	usage := map[string]any{
+		"turn_id":       turnID,
+		"input_tokens":  input,
+		"output_tokens": output,
+		"total_tokens":  input + output,
+		"calls":         1,
+		"model":         model,
+		"by_model": map[string]any{
+			model: map[string]any{
+				"calls":         1,
+				"input_tokens":  input,
+				"output_tokens": output,
+				"total_tokens":  input + output,
+			},
+		},
+	}
+	if incomplete {
+		usage["incomplete"] = true
+		usage["unmetered_calls"] = 1
+	}
+	payload := map[string]any{"turn_usage": usage}
+	if content != "" {
+		payload["content"] = content
+	}
+	return map[string]any{"type": msgType, "payload": payload}
+}
+
+// A job can span several turns, e.g. the reply that spawns a sub-agent and the
+// follow-up turn that delivers its result. Each turn may report growing totals
+// more than once. The job total keeps the latest value per turn and sums turns.
+func TestStreamPicoClawAI_SumsUsageAcrossTurns(t *testing.T) {
+	wsURL := newFakeGateway(t, []map[string]any{
+		turnUsageFrameForTurn("message.create", "spawned a helper", "turn-a", "model-a", 100, 10, false),
+		turnUsageFrameForTurn("message.update", "", "turn-a", "model-a", 250, 25, false),
+		turnUsageFrameForTurn("message.create", "helper result\n"+completionMarker, "turn-b", "model-b", 400, 40, true),
+	})
+	recorder := &callbackRecorder{}
+	callback := httptest.NewServer(http.HandlerFunc(recorder.handler))
+	defer callback.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, _, err := streamPicoClawAI(ctx, wsURL, "token", "scrape", "sess-1", callback.URL, "job-1"); err != nil {
+		t.Fatalf("streamPicoClawAI() error = %v", err)
+	}
+
+	payloads := recorder.snapshot()
+	terminal := payloads[len(payloads)-1]
+	if terminal["status"] != "completed" {
+		t.Fatalf("terminal status = %#v, want completed", terminal["status"])
+	}
+	usage, ok := terminal["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("terminal usage = %#v, want map", terminal["usage"])
+	}
+	if usage["input_tokens"] != float64(650) || usage["output_tokens"] != float64(65) ||
+		usage["total_tokens"] != float64(715) || usage["calls"] != float64(2) {
+		t.Fatalf("usage = %#v, want turn-a latest (275) + turn-b (440)", usage)
+	}
+	if usage["model"] != "model-b" || usage["incomplete"] != true || usage["unmetered_calls"] != float64(1) {
+		t.Fatalf("usage = %#v, want last model model-b and incomplete", usage)
+	}
+	byModel, _ := usage["by_model"].(map[string]any)
+	a, _ := byModel["model-a"].(map[string]any)
+	b, _ := byModel["model-b"].(map[string]any)
+	if a["total_tokens"] != float64(275) || b["total_tokens"] != float64(440) {
+		t.Fatalf("by_model = %#v, want model-a 275 and model-b 440", byModel)
+	}
+}

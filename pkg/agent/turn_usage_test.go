@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,19 +24,96 @@ func TestTurnUsage_AddAndSnapshot(t *testing.T) {
 		t.Fatalf("nil snapshot = %+v, want nil", got)
 	}
 
-	u := &turnUsage{}
+	u := newTurnUsage()
 	if got := u.snapshot(); got != nil {
 		t.Fatalf("empty snapshot = %+v, want nil", got)
 	}
 
-	u.add(nil, "ignored")
 	u.add(&providers.UsageInfo{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110}, "model-a")
 	u.add(&providers.UsageInfo{PromptTokens: 200, CompletionTokens: 20}, "model-b")
 	u.add(&providers.UsageInfo{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}, "")
+	u.add(&providers.UsageInfo{PromptTokens: 10, CompletionTokens: 1, TotalTokens: 11}, "model-a")
 
-	want := bus.TurnUsage{InputTokens: 301, OutputTokens: 31, TotalTokens: 332, Model: "model-b"}
-	if got := u.snapshot(); got == nil || *got != want {
-		t.Fatalf("snapshot = %+v, want %+v", got, want)
+	got := u.snapshot()
+	if got == nil {
+		t.Fatal("snapshot = nil")
+	}
+	if got.TurnID == "" {
+		t.Fatal("snapshot has no TurnID")
+	}
+	if got.InputTokens != 311 || got.OutputTokens != 32 || got.TotalTokens != 343 || got.Calls != 4 {
+		t.Fatalf("totals = %+v, want input=311 output=32 total=343 calls=4", got)
+	}
+	if got.Model != "model-a" {
+		t.Fatalf("Model = %q, want last served model-a", got.Model)
+	}
+	if got.Incomplete || got.UnmeteredCalls != 0 {
+		t.Fatalf("snapshot = %+v, want complete", got)
+	}
+	wantByModel := map[string]bus.ModelUsage{
+		"model-a":       {Calls: 2, InputTokens: 110, OutputTokens: 11, TotalTokens: 121},
+		"model-b":       {Calls: 1, InputTokens: 200, OutputTokens: 20, TotalTokens: 220},
+		unknownModelKey: {Calls: 1, InputTokens: 1, OutputTokens: 1, TotalTokens: 2},
+	}
+	if !reflect.DeepEqual(got.ByModel, wantByModel) {
+		t.Fatalf("ByModel = %+v, want %+v", got.ByModel, wantByModel)
+	}
+
+	// The snapshot is a copy: later calls must not change it.
+	u.add(&providers.UsageInfo{PromptTokens: 5, CompletionTokens: 5, TotalTokens: 10}, "model-b")
+	if got.ByModel["model-b"].Calls != 1 || got.TotalTokens != 343 {
+		t.Fatalf("snapshot changed after add: %+v", got)
+	}
+}
+
+func TestTurnUsage_UnmeteredCallsMarkIncomplete(t *testing.T) {
+	u := newTurnUsage()
+	u.add(nil, "silent-model")
+	got := u.snapshot()
+	if got == nil {
+		t.Fatal("a turn with only unmetered calls must still report usage")
+	}
+	if !got.Incomplete || got.UnmeteredCalls != 1 || got.Calls != 0 || got.TotalTokens != 0 {
+		t.Fatalf("snapshot = %+v, want incomplete with 1 unmetered call and 0 tokens", got)
+	}
+
+	u.add(&providers.UsageInfo{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}, "metered-model")
+	got = u.snapshot()
+	if !got.Incomplete || got.UnmeteredCalls != 1 || got.Calls != 1 || got.TotalTokens != 12 {
+		t.Fatalf("snapshot = %+v, want 1 metered + 1 unmetered call, incomplete", got)
+	}
+}
+
+func TestTurnUsage_MergeCarriedUsage(t *testing.T) {
+	u := newTurnUsage()
+	u.add(&providers.UsageInfo{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110}, "main-model")
+	u.merge(&bus.TurnUsage{
+		TurnID:       "child-turn",
+		InputTokens:  40,
+		OutputTokens: 4,
+		TotalTokens:  44,
+		Calls:        2,
+		Model:        "child-model",
+		ByModel: map[string]bus.ModelUsage{
+			"child-model": {Calls: 2, InputTokens: 40, OutputTokens: 4, TotalTokens: 44},
+		},
+		UnmeteredCalls: 1,
+		Incomplete:     true,
+	})
+	u.merge(nil)
+
+	got := u.snapshot()
+	if got.TurnID == "child-turn" {
+		t.Fatal("merge must keep this turn's own TurnID")
+	}
+	if got.InputTokens != 140 || got.OutputTokens != 14 || got.TotalTokens != 154 || got.Calls != 3 {
+		t.Fatalf("totals = %+v, want input=140 output=14 total=154 calls=3", got)
+	}
+	if got.Model != "main-model" || !got.Incomplete || got.UnmeteredCalls != 1 {
+		t.Fatalf("snapshot = %+v, want model main-model, incomplete, 1 unmetered", got)
+	}
+	if got.ByModel["child-model"].TotalTokens != 44 || got.ByModel["main-model"].TotalTokens != 110 {
+		t.Fatalf("ByModel = %+v, want main-model and child-model entries", got.ByModel)
 	}
 }
 
@@ -135,7 +213,7 @@ func TestProcessMessageSync_PublishesAccumulatedTurnUsage(t *testing.T) {
 }
 
 func TestTurnUsage_WaitTracksBackgroundWork(t *testing.T) {
-	u := &turnUsage{}
+	u := newTurnUsage()
 	if !u.wait(10 * time.Millisecond) {
 		t.Fatal("wait() with no pending work should return true")
 	}
@@ -254,7 +332,8 @@ func TestLegacyCompact_SummarizationUsageIsTrackedAndCounted(t *testing.T) {
 	}
 }
 
-func TestSpawnSubTurn_UsageRollsIntoParentAndReleasesBackgroundWork(t *testing.T) {
+func newSubTurnUsageTestLoop(t *testing.T) (*AgentLoop, *usageSummaryProvider) {
+	t.Helper()
 	cfg := &config.Config{
 		Agents: config.AgentsConfig{
 			Defaults: config.AgentDefaults{
@@ -266,30 +345,120 @@ func TestSpawnSubTurn_UsageRollsIntoParentAndReleasesBackgroundWork(t *testing.T
 		},
 	}
 	provider := &usageSummaryProvider{}
-	al := NewAgentLoop(cfg, bus.NewMessageBus(), provider)
+	return NewAgentLoop(cfg, bus.NewMessageBus(), provider), provider
+}
 
-	parent := &turnState{
+func newSubTurnUsageTestParent(turnID string) *turnState {
+	return &turnState{
 		ctx:            context.Background(),
-		turnID:         "parent-usage-1",
+		turnID:         turnID,
 		pendingResults: make(chan *tools.ToolResult, 1),
 		session:        &ephemeralSessionStore{},
-		usage:          &turnUsage{},
+		usage:          newTurnUsage(),
 	}
+}
 
-	if _, err := spawnSubTurn(context.Background(), al, parent, SubTurnConfig{
+func TestSpawnSubTurn_SyncUsageRollsIntoParent(t *testing.T) {
+	al, provider := newSubTurnUsageTestLoop(t)
+	parent := newSubTurnUsageTestParent("parent-usage-sync")
+
+	result, err := spawnSubTurn(context.Background(), al, parent, SubTurnConfig{
 		Model: "gpt-4o-mini",
 		Tools: []tools.Tool{},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("spawnSubTurn() error = %v", err)
 	}
 
-	if !parent.usage.wait(10 * time.Millisecond) {
-		t.Fatal("sub-turn background work was not released")
-	}
 	calls := int(provider.calls.Load())
 	got := parent.usage.snapshot()
 	if calls == 0 || got == nil || got.TotalTokens != 55*calls {
 		t.Fatalf("parent usage = %+v, want %d sub-turn calls counted", got, calls)
+	}
+	if result.CarriedUsage != nil {
+		t.Fatalf("sync result CarriedUsage = %+v, want nil (already in parent)", result.CarriedUsage)
+	}
+}
+
+func TestSpawnSubTurn_AsyncUsageIsCarriedOnResultNotParent(t *testing.T) {
+	al, provider := newSubTurnUsageTestLoop(t)
+	parent := newSubTurnUsageTestParent("parent-usage-async")
+	parent.usage.add(&providers.UsageInfo{PromptTokens: 7, CompletionTokens: 1, TotalTokens: 8}, "parent-model")
+
+	result, err := spawnSubTurn(context.Background(), al, parent, SubTurnConfig{
+		Model: "gpt-4o-mini",
+		Tools: []tools.Tool{},
+		Async: true,
+	})
+	if err != nil {
+		t.Fatalf("spawnSubTurn() error = %v", err)
+	}
+
+	if got := parent.usage.snapshot(); got.TotalTokens != 8 || got.Calls != 1 {
+		t.Fatalf("parent usage = %+v, want only the parent's own call", got)
+	}
+	if !parent.usage.wait(10 * time.Millisecond) {
+		t.Fatal("async sub-turn must not hold the parent's reply")
+	}
+	calls := int(provider.calls.Load())
+	carried := result.CarriedUsage
+	if calls == 0 || carried == nil || carried.TotalTokens != 55*calls || carried.Calls != calls {
+		t.Fatalf("CarriedUsage = %+v, want %d sub-turn calls", carried, calls)
+	}
+	if carried.TurnID == "" || carried.TurnID == parent.usage.snapshot().TurnID {
+		t.Fatalf("CarriedUsage.TurnID = %q, want the sub-turn's own id", carried.TurnID)
+	}
+}
+
+func TestProcessMessageSync_FollowUpTurnIncludesCarriedUsage(t *testing.T) {
+	cfg := &config.Config{
+		Agents: config.AgentsConfig{
+			Defaults: config.AgentDefaults{
+				Workspace:         t.TempDir(),
+				ModelName:         "test-model",
+				MaxTokens:         4096,
+				MaxToolIterations: 10,
+			},
+		},
+	}
+	msgBus := bus.NewMessageBus()
+	provider := &fixedUsageProvider{
+		content: "subagent finished",
+		usage:   providers.UsageInfo{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110},
+	}
+	al := NewAgentLoop(cfg, msgBus, provider)
+
+	// This is what the async spawn callback publishes when a sub-agent finishes.
+	al.processMessageSync(context.Background(), bus.InboundMessage{
+		Context: bus.InboundContext{
+			Channel:  "system",
+			ChatID:   "telegram:chat-1",
+			ChatType: "direct",
+			SenderID: "async:spawn",
+		},
+		Content: "Task completed. Result: 42",
+		CarriedUsage: &bus.TurnUsage{
+			TurnID:       "subturn-1",
+			InputTokens:  500,
+			OutputTokens: 50,
+			TotalTokens:  550,
+			Calls:        2,
+			Model:        "sub-model",
+			ByModel: map[string]bus.ModelUsage{
+				"sub-model": {Calls: 2, InputTokens: 500, OutputTokens: 50, TotalTokens: 550},
+			},
+		},
+	})
+
+	got := waitForOutboundTurnUsage(t, msgBus, "subagent finished")
+	if got.InputTokens != 600 || got.OutputTokens != 60 || got.TotalTokens != 660 || got.Calls != 3 {
+		t.Fatalf("TurnUsage = %+v, want sub-agent (550) + follow-up call (110)", got)
+	}
+	if got.ByModel["sub-model"].TotalTokens != 550 {
+		t.Fatalf("ByModel = %+v, want sub-model entry carried in", got.ByModel)
+	}
+	if got.TurnID == "subturn-1" {
+		t.Fatal("follow-up turn must report under its own TurnID")
 	}
 }
 
