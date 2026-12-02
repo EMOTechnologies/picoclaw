@@ -521,6 +521,13 @@ toolLoop:
 
 			content := result.ContentForLLM()
 			if content == "" {
+				if u := result.CarriedUsage; u != nil {
+					logger.WarnCF("agent", "Async tool result is empty; its LLM usage is not reported",
+						map[string]any{
+							"tool":         asyncToolName,
+							"total_tokens": u.TotalTokens,
+						})
+				}
 				return
 			}
 
@@ -549,7 +556,8 @@ toolLoop:
 					ChatType: "direct",
 					SenderID: fmt.Sprintf("async:%s", asyncToolName),
 				},
-				Content: content,
+				Content:      content,
+				CarriedUsage: result.CarriedUsage,
 			})
 		}
 

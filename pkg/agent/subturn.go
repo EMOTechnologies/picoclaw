@@ -407,6 +407,14 @@ func spawnSubTurn(
 	childTS.depth = parentTS.depth + 1
 	childTS.parentTurnID = parentTS.turnID
 	childTS.parentTurnState = parentTS
+	if cfg.Async {
+		// An async sub-turn outlives the parent's reply, so it gets its own usage.
+		// The total is attached to its result and carried into the follow-up turn
+		// that delivers it, instead of holding the parent's reply until it ends.
+		childTS.usage = newTurnUsage()
+	} else {
+		childTS.usage = parentTS.usage
+	}
 	childTS.pendingResults = make(chan *tools.ToolResult, 16)
 	childTS.concurrencySem = make(chan struct{}, rtCfg.maxConcurrent)
 	childTS.al = al                  // back-ref for hard abort cascade
@@ -466,6 +474,9 @@ func spawnSubTurn(
 
 		// Result Delivery Strategy (Async vs Sync)
 		if cfg.Async {
+			if result != nil {
+				result.CarriedUsage = childTS.usage.snapshot()
+			}
 			deliverSubTurnResult(al, parentTS, childID, result)
 		}
 

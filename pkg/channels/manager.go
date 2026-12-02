@@ -438,6 +438,7 @@ func (m *Manager) preSend(ctx context.Context, name string, msg bus.OutboundMess
 					dismissTrackedToolFeedbackMessage(ctx, ch, chatID, &msg.Context)
 				}
 			}
+			reportStreamedTurnUsage(ctx, name, ch, chatID, msg.TurnUsage)
 			return nil, true
 		}
 	}
@@ -889,6 +890,25 @@ func (m *Manager) streamAuxiliaryTombstoneActive(key string) bool {
 		return false
 	}
 	return true
+}
+
+// reportStreamedTurnUsage forwards the turn's aggregated usage, carried only by
+// the final outbound message, to a streamed reply when that message is dropped.
+func reportStreamedTurnUsage(ctx context.Context, name string, ch Channel, chatID string, usage *bus.TurnUsage) {
+	if usage == nil {
+		return
+	}
+	reporter, ok := ch.(TurnUsageReporter)
+	if !ok {
+		return
+	}
+	if err := reporter.ReportStreamedTurnUsage(ctx, chatID, usage); err != nil {
+		logger.WarnCF("channels", "Failed to report streamed turn usage", map[string]any{
+			"channel": name,
+			"chat_id": chatID,
+			"error":   err.Error(),
+		})
+	}
 }
 
 func (m *Manager) streamActiveForChat(channel, chatID string) bool {

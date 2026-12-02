@@ -2,8 +2,14 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/sipeed/picoclaw/pkg/backgroundwork"
+	"github.com/sipeed/picoclaw/pkg/bus"
 )
 
 // mockSpawner implements SubTurnSpawner for testing.
@@ -111,5 +117,73 @@ func TestSpawnTool_Execute_NilManager(t *testing.T) {
 	}
 	if !strings.Contains(result.ForLLM, "Subagent manager not configured") {
 		t.Errorf("Error message should mention manager not configured, got: %s", result.ForLLM)
+	}
+}
+
+type blockingSpawner struct {
+	release chan struct{}
+	result  *ToolResult
+	err     error
+}
+
+func (m *blockingSpawner) SpawnSubTurn(ctx context.Context, cfg SubTurnConfig) (*ToolResult, error) {
+	<-m.release
+	return m.result, m.err
+}
+
+// Async spawns are fire-and-forget: they must not hold the parent's reply via
+// the background-work tracker, and their usage must reach the callback.
+func TestSpawnTool_Execute_AsyncDoesNotHoldReplyAndForwardsUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "sub-turn error", err: errors.New("sub-turn failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tracked atomic.Int32
+			ctx := backgroundwork.WithTracker(context.Background(), func() func() {
+				tracked.Add(1)
+				return func() {}
+			})
+
+			usage := &bus.TurnUsage{TurnID: "sub-1", InputTokens: 40, OutputTokens: 4, TotalTokens: 44, Calls: 1}
+			spawner := &blockingSpawner{
+				release: make(chan struct{}),
+				result:  &ToolResult{ForLLM: "done", CarriedUsage: usage},
+				err:     tc.err,
+			}
+			tool := NewSpawnTool(NewSubagentManager(&MockLLMProvider{}, "test-model", "/tmp/test"))
+			tool.SetSpawner(spawner)
+
+			delivered := make(chan *ToolResult, 1)
+			result := tool.ExecuteAsync(
+				ctx,
+				map[string]any{"task": "background task"},
+				func(_ context.Context, r *ToolResult) {
+					delivered <- r
+				},
+			)
+			if result == nil || result.IsError || !result.Async {
+				t.Fatalf("Execute() = %+v, want immediate async acknowledgement", result)
+			}
+			if n := tracked.Load(); n != 0 {
+				t.Fatalf("async spawn registered %d background tracker(s), want 0", n)
+			}
+
+			close(spawner.release)
+			select {
+			case r := <-delivered:
+				if r.CarriedUsage != usage {
+					t.Fatalf("callback CarriedUsage = %+v, want sub-turn usage", r.CarriedUsage)
+				}
+				if (tc.err != nil) != r.IsError {
+					t.Fatalf("callback IsError = %v, want %v", r.IsError, tc.err != nil)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("callback was not called after the sub-turn finished")
+			}
+		})
 	}
 }

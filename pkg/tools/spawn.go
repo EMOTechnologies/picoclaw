@@ -127,7 +127,8 @@ Task: %s`,
 
 	// Use spawner if available (direct SpawnSubTurn call)
 	if t.spawner != nil {
-		// Launch async sub-turn in goroutine
+		// Launch async sub-turn in goroutine. It is fire-and-forget: the parent
+		// reply does not wait for it, and its LLM usage travels with the result.
 		go func() {
 			result, err := t.spawner.SpawnSubTurn(ctx, SubTurnConfig{
 				Model:         t.defaultModel,
@@ -140,7 +141,11 @@ Task: %s`,
 				TargetAgentID: targetAgentID,
 			})
 			if err != nil {
-				result = ErrorResult(fmt.Sprintf("Spawn failed: %v", err)).WithError(err)
+				errResult := ErrorResult(fmt.Sprintf("Spawn failed: %v", err)).WithError(err)
+				if result != nil {
+					errResult.CarriedUsage = result.CarriedUsage
+				}
+				result = errResult
 			}
 
 			// Call callback if provided

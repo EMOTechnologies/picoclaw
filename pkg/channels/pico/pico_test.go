@@ -1039,3 +1039,125 @@ func newTestPicoWebSocket(t *testing.T) (*websocket.Conn, <-chan PicoMessage, fu
 	defer resp.Body.Close()
 	return clientConn, received, cleanup
 }
+
+func TestSend_IncludesTurnUsageOnCreateAndFinalizedUpdate(t *testing.T) {
+	ch := newTestPicoChannel(t)
+
+	if err := ch.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer ch.Stop(context.Background())
+
+	clientConn, received, cleanup := newTestPicoWebSocket(t)
+	defer cleanup()
+	ch.addConnForTest(&picoConn{id: "conn-1", conn: clientConn, sessionID: "sess-1"})
+
+	assertTurnUsage := func(t *testing.T, payload map[string]any, wantTotal float64) {
+		t.Helper()
+		usage, ok := payload["turn_usage"].(map[string]any)
+		if !ok {
+			t.Fatalf("turn_usage = %#v, want map payload", payload["turn_usage"])
+		}
+		if got := usage["input_tokens"]; got != float64(100) {
+			t.Fatalf("input_tokens = %#v, want 100", got)
+		}
+		if got := usage["total_tokens"]; got != wantTotal {
+			t.Fatalf("total_tokens = %#v, want %v", got, wantTotal)
+		}
+		if got := usage["model"]; got != "openai/gpt-4o" {
+			t.Fatalf("model = %#v, want openai/gpt-4o", got)
+		}
+	}
+
+	if _, err := ch.Send(context.Background(), bus.OutboundMessage{
+		ChatID:    "pico:sess-1",
+		Content:   "interim",
+		Context:   bus.InboundContext{Channel: "pico", ChatID: "pico:sess-1"},
+		TurnUsage: &bus.TurnUsage{InputTokens: 100, OutputTokens: 10, TotalTokens: 110, Model: "openai/gpt-4o"},
+	}); err != nil {
+		t.Fatalf("Send(create) error = %v", err)
+	}
+
+	select {
+	case msg := <-received:
+		if msg.Type != TypeMessageCreate {
+			t.Fatalf("message type = %q, want %q", msg.Type, TypeMessageCreate)
+		}
+		assertTurnUsage(t, msg.Payload, 110)
+	case <-time.After(time.Second):
+		t.Fatal("expected message.create to be delivered")
+	}
+
+	ch.RecordToolFeedbackMessage("pico:sess-1", "msg-progress", "🔧 `read_file`")
+	if _, err := ch.Send(context.Background(), bus.OutboundMessage{
+		ChatID:    "pico:sess-1",
+		Content:   "final reply",
+		Context:   bus.InboundContext{Channel: "pico", ChatID: "pico:sess-1"},
+		TurnUsage: &bus.TurnUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120, Model: "openai/gpt-4o"},
+	}); err != nil {
+		t.Fatalf("Send(final) error = %v", err)
+	}
+
+	select {
+	case msg := <-received:
+		if msg.Type != TypeMessageUpdate {
+			t.Fatalf("message type = %q, want %q", msg.Type, TypeMessageUpdate)
+		}
+		assertTurnUsage(t, msg.Payload, 120)
+	case <-time.After(time.Second):
+		t.Fatal("expected message.update to be delivered")
+	}
+}
+
+func TestReportStreamedTurnUsage_UpdatesFinalizedStreamOnce(t *testing.T) {
+	ch := newTestPicoChannel(t)
+	ch.config.Streaming = config.StreamingConfig{Enabled: true}
+	if err := ch.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer ch.Stop(context.Background())
+
+	clientConn, received, cleanup := newTestPicoWebSocket(t)
+	defer cleanup()
+	ch.addConnForTest(&picoConn{id: "conn-1", conn: clientConn, sessionID: "sess-1"})
+
+	usage := &bus.TurnUsage{TurnID: "turn-1", InputTokens: 100, OutputTokens: 10, TotalTokens: 110, Calls: 2}
+
+	// Nothing streamed yet: nothing to attach to.
+	if err := ch.ReportStreamedTurnUsage(context.Background(), "pico:sess-1", usage); err != nil {
+		t.Fatalf("ReportStreamedTurnUsage() error = %v", err)
+	}
+	assertNoPicoMessage(t, received)
+
+	streamer, err := ch.BeginStream(context.Background(), "pico:sess-1")
+	if err != nil {
+		t.Fatalf("BeginStream() error = %v", err)
+	}
+	streamer.(interface{ SetModelName(modelName string) }).SetModelName("gpt-5.4")
+	if err := streamer.Finalize(context.Background(), "streamed answer"); err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+	created := mustReceivePicoMessage(t, received)
+	msgID, _ := created.Payload["message_id"].(string)
+
+	if err := ch.ReportStreamedTurnUsage(context.Background(), "pico:sess-1", usage); err != nil {
+		t.Fatalf("ReportStreamedTurnUsage() error = %v", err)
+	}
+	update := mustReceivePicoMessage(t, received)
+	if update.Type != TypeMessageUpdate || update.Payload["message_id"] != msgID {
+		t.Fatalf("usage frame = %s %v, want message.update of %q", update.Type, update.Payload["message_id"], msgID)
+	}
+	if update.Payload[PayloadKeyContent] != "streamed answer" || update.Payload[PayloadKeyModelName] != "gpt-5.4" {
+		t.Fatalf("usage frame payload = %+v, want unchanged content and model", update.Payload)
+	}
+	got, ok := update.Payload[PayloadKeyTurnUsage].(map[string]any)
+	if !ok || got["turn_id"] != "turn-1" || got["total_tokens"] != float64(110) || got["calls"] != float64(2) {
+		t.Fatalf("turn_usage = %#v, want turn-1 with 110 tokens and 2 calls", update.Payload[PayloadKeyTurnUsage])
+	}
+
+	// Reported once; a second report has nothing left to attach to.
+	if err := ch.ReportStreamedTurnUsage(context.Background(), "pico:sess-1", usage); err != nil {
+		t.Fatalf("ReportStreamedTurnUsage() error = %v", err)
+	}
+	assertNoPicoMessage(t, received)
+}

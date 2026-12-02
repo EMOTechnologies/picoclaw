@@ -28,7 +28,8 @@ const (
 	PayloadKeyPlaceholder = "placeholder"
 	PayloadKeyToolCalls   = "tool_calls"
 	PayloadKeyModelName   = "model_name"
-	PayloadKeyUsage       = "usage"
+	PayloadKeyUsage       = "usage"      // last streamed LLM call only (upstream)
+	PayloadKeyTurnUsage   = "turn_usage" // whole turn, for metering; see bus.TurnUsage
 
 	MessageKindThought   = "thought"
 	MessageKindToolCalls = "tool_calls"

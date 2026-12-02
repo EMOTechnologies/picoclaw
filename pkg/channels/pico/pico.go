@@ -107,6 +107,15 @@ type PicoChannel struct {
 	deleteMessageFn    func(context.Context, string, string) error
 	// broadcastFn lets tests intercept outbound broadcasts. nil → broadcastToSession.
 	broadcastFn func(chatID string, msg PicoMessage) error
+	// finalizedStreams remembers the last finalized streamed reply per chat
+	// (chatID → finalizedStream) so the turn's usage can be attached to it.
+	finalizedStreams sync.Map
+}
+
+type finalizedStream struct {
+	messageID string
+	content   string
+	modelName string
 }
 
 // NewPicoChannel creates a new Pico Protocol channel.
@@ -346,6 +355,7 @@ func (c *PicoChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]stri
 		}
 	}
 	setContextUsagePayload(payload, msg.ContextUsage)
+	setAggregatedTurnUsagePayload(payload, msg.TurnUsage)
 	outMsg := newMessage(TypeMessageCreate, payload)
 
 	if err := c.broadcastToSession(msg.ChatID, outMsg); err != nil {
@@ -361,7 +371,7 @@ func (c *PicoChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]stri
 
 // EditMessage implements channels.MessageEditor.
 func (c *PicoChannel) EditMessage(ctx context.Context, chatID string, messageID string, content string) error {
-	return c.editMessage(ctx, chatID, messageID, content, nil)
+	return c.editMessage(ctx, chatID, messageID, content, nil, nil)
 }
 
 func (c *PicoChannel) EditMessageWithPayload(
@@ -466,6 +476,7 @@ func (c *PicoChannel) FinalizeToolFeedbackMessage(ctx context.Context, msg bus.O
 	if modelName := strings.TrimSpace(msg.Context.Raw[PayloadKeyModelName]); modelName != "" {
 		payload[PayloadKeyModelName] = modelName
 	}
+	setAggregatedTurnUsagePayload(payload, msg.TurnUsage)
 	return c.finalizeTrackedToolFeedbackMessage(
 		ctx,
 		msg.ChatID,
@@ -583,7 +594,40 @@ func (s *picoStreamer) Finalize(ctx context.Context, content string) error {
 func (s *picoStreamer) FinalizeWithContext(ctx context.Context, content string, contextUsage *bus.ContextUsage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.updateLocked(ctx, content, true, contextUsage)
+	if err := s.updateLocked(ctx, content, true, contextUsage); err != nil {
+		return err
+	}
+	if s.messageID != "" {
+		s.channel.finalizedStreams.Store(s.chatID, finalizedStream{
+			messageID: s.messageID,
+			content:   s.lastContent,
+			modelName: s.modelName,
+		})
+	}
+	return nil
+}
+
+// ReportStreamedTurnUsage implements channels.TurnUsageReporter. A streamed
+// reply is finalized before the turn ends, and the final outbound message that
+// carries the aggregated turn usage is then dropped as a duplicate. Re-send the
+// streamed message unchanged with "turn_usage" attached so it is not lost.
+func (c *PicoChannel) ReportStreamedTurnUsage(ctx context.Context, chatID string, usage *bus.TurnUsage) error {
+	if usage == nil {
+		return nil
+	}
+	v, ok := c.finalizedStreams.LoadAndDelete(chatID)
+	if !ok {
+		return nil
+	}
+	stream := v.(finalizedStream)
+	payload := map[string]any{
+		PayloadKeyContent: stream.content,
+	}
+	if stream.modelName != "" {
+		payload[PayloadKeyModelName] = stream.modelName
+	}
+	setAggregatedTurnUsagePayload(payload, usage)
+	return c.editMessagePayload(ctx, chatID, stream.messageID, payload, nil)
 }
 
 func (s *picoStreamer) UpdateReasoning(ctx context.Context, content string) error {
@@ -1430,9 +1474,10 @@ func setContextUsagePayload(payload map[string]any, u *bus.ContextUsage) {
 	}
 }
 
-// setTurnUsagePayload attaches real per-turn LLM token usage to the payload.
-// Input and output are kept separate (billed at different rates); total is a
-// convenience sum. Omitted entirely when both counts are zero.
+// setTurnUsagePayload attaches the token usage of the last LLM call of a
+// streamed reply as "usage" (upstream field). It does not include tool-loop
+// iterations, sub-turns or compaction; use "turn_usage" for metering.
+// Omitted entirely when both counts are zero.
 func setTurnUsagePayload(payload map[string]any, inputTokens, outputTokens int) {
 	if inputTokens <= 0 && outputTokens <= 0 {
 		return
@@ -1442,6 +1487,17 @@ func setTurnUsagePayload(payload map[string]any, inputTokens, outputTokens int) 
 		"output_tokens": outputTokens,
 		"total_tokens":  inputTokens + outputTokens,
 	}
+}
+
+// setAggregatedTurnUsagePayload attaches the whole turn's LLM usage as
+// "turn_usage". This is the field to meter on. It is different from "usage"
+// (setTurnUsagePayload), which covers only the single streamed LLM call.
+// See docs/pico-protocol-completion.md#token-usage.
+func setAggregatedTurnUsagePayload(payload map[string]any, u *bus.TurnUsage) {
+	if u == nil {
+		return
+	}
+	payload[PayloadKeyTurnUsage] = u
 }
 
 func picoToolCallsPayload(msg bus.OutboundMessage) ([]utils.VisibleToolCall, bool) {
@@ -1463,10 +1519,13 @@ func (c *PicoChannel) editMessage(
 	messageID string,
 	content string,
 	contextUsage *bus.ContextUsage,
+	turnUsage *bus.TurnUsage,
 ) error {
-	return c.editMessagePayload(ctx, chatID, messageID, map[string]any{
+	payload := map[string]any{
 		PayloadKeyContent: content,
-	}, contextUsage)
+	}
+	setAggregatedTurnUsagePayload(payload, turnUsage)
+	return c.editMessagePayload(ctx, chatID, messageID, payload, contextUsage)
 }
 
 func (c *PicoChannel) editMessagePayload(
